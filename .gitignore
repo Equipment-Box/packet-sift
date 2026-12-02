@@ -1,0 +1,15 @@
+captures/
+evidence/
+*.capture
+*.sqlite3*
+*.pcap
+*.pcapng
+__pycache__/
+*.cap
+*.trace
+.env
+.env.*
+*.key
+*.pem
+*.log
+*.zip
