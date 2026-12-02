@@ -19,7 +19,7 @@ python capture.py flows sample.pcapng
 python capture.py scan sample.pcapng --dns-errors
 python capture.py hits
 python capture.py --help
-python -m unittest -v test_rotation
+python -m unittest discover -v
 ```
 
 将示例文件名换成本机抓包文件路径。如果会话已经结束且部分分段索引失败，可运行 `python capture.py recover "会话目录"` 重试。使用自定义证据库时添加 `--store "原证据库目录"`。
