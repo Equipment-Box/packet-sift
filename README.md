@@ -24,6 +24,18 @@ python -m unittest discover -v
 
 将示例文件名换成本机抓包文件路径。如果会话已经结束且部分分段索引失败，可运行 `python capture.py recover "会话目录"` 重试。使用自定义证据库时添加 `--store "原证据库目录"`。
 
+### 中断后的恢复 / Interrupted captures
+
+使用本版启动的带筛选规则的会话意外退出后，在项目目录执行：
+
+```powershell
+python capture.py recover "captures/会话目录名"
+```
+
+把目录名换成实际会话。程序优先补扫 pending 中已经完整保存的分段；成功后释放暂存文件，失败则保留以供检查。运行中的新版会话和同时进行的另一轮补扫会持有互斥锁。旧版缺少结束记录时无法确认会话状态，只能单独检查保留的文件。补扫成功不代表驱动没有丢包，也不能找回已经轮换消失的文件。
+
+After an interrupted capture, run the recovery command above with the actual session path. Use `--store` for a custom evidence directory. The command retries completed pending files and refuses sessions currently locked by capture or recovery. A session without an end record retains its unknown exit status.
+
 ## 数据与模型
 
 实时原始分段和日志保存在 captures，命中索引及包含命中帧的完整分段保存在 evidence。完整分段可能包含同一时段的其他流量。分享项目时仅分发源码。在界面删除记录时，程序检查该归档是否仍被其他记录引用。
@@ -34,7 +46,11 @@ python -m unittest discover -v
 
 此前版本在 Windows WLAN 上运行满 8 小时，发现高峰期间分析队列落后于 60 段轮换窗口。当前版本在收到关闭通知时先保留文件，再排队分析。默认暂存上限 2 GiB，达到容量边界导致下一段无法保留时请求停止并记录缺口。未成功索引的暂存文件可供补扫。
 
-附带的回归测试模拟分段生成和延迟分析，检查超过 60 段积压时的逐段内容与顺序，以及暂存上限。修复后的实机 8 小时复测、24–48 小时稳定性、虚拟机和真实在线模型接口仍待验证。DNS 错误响应计数表示规则命中次数，需要结合具体帧判断原因。
+附带的回归测试模拟分段生成和延迟分析，检查超过 60 段积压时的逐段内容与顺序，以及暂存上限。修复后的 Windows WLAN 实机复测运行了 8 小时，556 个分段连续，52 条命中均已与归档原始帧核对。驱动报告丢弃 6,950 包。24–48 小时稳定性、虚拟机和真实在线模型接口仍待验证。DNS 错误响应计数表示规则命中次数，需要结合具体帧判断原因。
+
+## 抓包质量对照
+
+命令行 `start` 可选 `--buffer-mib 16`，表示请求 16 MiB 驱动缓冲区。省略该参数会使用 dumpcap 默认值。使用同一网卡、时长、筛选规则和相似流量比较两次会话。日志中的 `close_observed_at` 是收到分段关闭通知的本机时间，`file_bytes` 是抓包文件大小（含文件格式开销）。`quality.drop_sources` 保留 dumpcap 在结束时实际报告的各项计数，不能用于推算每秒丢包。
 
 ## 许可
 

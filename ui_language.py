@@ -2,6 +2,10 @@
 import tkinter as tk
 
 PAIRS = """
+等待首段分析|Waiting for first segment analysis
+已分析分段的规则命中数|Rule matches in indexed segments
+本次规则命中为 0|No matches this session
+成功的 DNS 查询可用域名规则查看。|Use a domain rule to match successful DNS queries.
 采集网卡|Capture adapter
 加载网卡|Load adapters
 刷新网卡|Refresh adapters

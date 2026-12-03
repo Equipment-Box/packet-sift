@@ -1,5 +1,6 @@
 """Windows packet capture with Wireshark's dumpcap. Requires Python 3.10+."""
 
+from contextlib import contextmanager, closing
 import argparse
 import ipaddress
 import json
@@ -61,11 +62,12 @@ def main():
     flows.add_argument("input", type=Path)
     summary = commands.add_parser("summary", help="Create a local summary from a session folder")
     summary.add_argument("session", type=Path)
-    retry = commands.add_parser("recover", help="Retry failed segments from a finished capture session")
+    retry = commands.add_parser("recover", help="Recover closed segments after a capture stops or is interrupted")
     retry.add_argument("session", type=Path)
-    retry.add_argument("--store", type=Path, default=evidence.STORE)
+    retry.add_argument("--store", type=Path, help="Evidence directory; specify the original location for custom stores")
     start = commands.add_parser("start", help="Capture until Ctrl+C or the time limit")
     start.add_argument("interface", help="Interface number or device name from interfaces")
+    start.add_argument("--buffer-mib", type=positive, help="Requested kernel capture buffer in MiB (dumpcap default if omitted)")
     start.add_argument("--filter", help="Optional capture filter, e.g. port 53")
     start.add_argument("--seconds", type=positive, help="Stop automatically after N seconds")
     start.add_argument("--controlled", action="store_true", help=argparse.SUPPRESS)
@@ -95,7 +97,7 @@ def main():
     exe = args.dumpcap or find_dumpcap()
     if args.action == "recover":
         tshark = Path(shutil.which(exe) or exe).resolve().with_name("tshark.exe")
-        return recover(args.session.resolve(), args.store.resolve(), tshark)
+        return recover(args.session.resolve(), args.store.resolve() if args.store else None, tshark)
     if args.action == "flows":
         tshark = Path(shutil.which(exe) or exe).resolve().with_name("tshark.exe")
         print(conversations.report(args.input, tshark))
@@ -133,6 +135,8 @@ def main():
     command = [exe, "-p", "-i", args.interface, "-F", "pcapng", "-w", str(session / "traffic.pcapng"),
                "-b", f"duration:{args.segment_seconds}", "-b", f"filesize:{args.segment_kb}",
                "-b", f"files:{args.files}"]
+    if args.buffer_mib is not None:
+        command.extend(["-B", str(args.buffer_mib)])
     if args.filter:
         command.extend(["-f", args.filter])
     if args.seconds:
@@ -140,25 +144,37 @@ def main():
     print(f"Session: {session}\nPress Ctrl+C to stop.", flush=True)
     command[command.index("-w") + 1] = "traffic.pcapng"
     command.extend(["-b", "printname:stdout"])
-    journal = Journal(session)
-    journal.add("start", seconds=args.seconds, rules=list(selected), interface=args.interface,
-                evidence_store=str(args.store.resolve()),
-                archive_stop_gib=args.archive_stop_gib if args.controlled and selected else None,
-                minimum_free_gib=2 if args.controlled else None)
-    try:
-        if args.controlled:
-            reason = storage_reason(session, args.store, bool(selected), args.archive_stop_gib)
-            if reason:
-                raise OSError(reason)
-        status = monitor(command, session, selected, tshark if selected else None, args.store,
-                         args.controlled, journal, args.archive_stop_gib)
-    except BaseException as error:
-        journal.add("error", message=str(error))
+    with session_lock(session):
+        journal = Journal(session)
+        journal.add("start", lock_version=1, seconds=args.seconds, rules=list(selected), interface=args.interface,
+                    requested_buffer_mib=args.buffer_mib, evidence_store=str(args.store.resolve()),
+                    archive_stop_gib=args.archive_stop_gib if args.controlled and selected else None,
+                    minimum_free_gib=2 if args.controlled else None)
+        try:
+            if args.controlled:
+                reason = storage_reason(session, args.store, bool(selected), args.archive_stop_gib)
+                if reason:
+                    raise OSError(reason)
+            status = monitor(command, session, selected, tshark if selected else None, args.store,
+                             args.controlled, journal, args.archive_stop_gib)
+        except BaseException as error:
+            journal.add("error", message=str(error))
+            write_summary(session)
+            raise
+        journal.add("end", exit_code=status)
         write_summary(session)
-        raise
-    journal.add("end", exit_code=status)
-    write_summary(session)
-    return status
+        return status
+
+
+@contextmanager
+def session_lock(session):
+    # SQLite releases the OS lock even if the capture backend is killed.
+    with closing(sqlite3.connect(session / "session-lock.sqlite3", timeout=0)) as db:
+        try:
+            db.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as error:
+            raise ValueError("Cannot lock session. Capture or recovery may still be running.") from error
+        yield
 
 
 class Journal:
@@ -175,10 +191,39 @@ class Journal:
 
 
 def recover(session, store, tshark):
-    rows = [json.loads(line) for line in (session / "session.jsonl").read_text("utf-8").splitlines()]
-    if not rows or rows[0].get("event") != "start" or not any(
-            r.get("event") in ("end", "error") for r in rows):
-        raise ValueError("Recovery requires a finished session journal.")
+    with session_lock(session):
+        return recover_locked(session, store, tshark)
+
+
+def recover_locked(session, store, tshark):
+    log = session / "session.jsonl"
+    raw = log.read_bytes()
+    lines = raw.splitlines()
+    rows = []
+    for index, line in enumerate(lines):
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            if index == 0:
+                raise ValueError("Damaged session start.")
+            # Keep damaged lines in the journal for the session summary.
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get("event"), str):
+            raise ValueError("Invalid session journal event.")
+        rows.append(row)
+    if not rows or rows[0].get("event") != "start":
+        raise ValueError("Missing session start.")
+    if rows[0].get("lock_version") != 1 and not any(
+            r["event"] in ("end", "error") for r in rows):
+        raise ValueError("Cannot confirm that this older capture has stopped.")
+    original_store = Path(rows[0].get("evidence_store", evidence.STORE))
+    if store is None:
+        if original_store.resolve() != evidence.STORE.resolve():
+            raise ValueError("Specify the original custom evidence directory with --store.")
+        store = evidence.STORE
+    if not raw.endswith(b"\n"):
+        with log.open("ab") as stream:
+            stream.write(b"\n")
     selected = {}
     for label in rows[0]["rules"]:
         options = argparse.Namespace(ip=None, domain=None, dns_errors=False)
@@ -191,8 +236,17 @@ def recover(session, store, tshark):
         else:
             raise ValueError("Unsupported recorded rule.")
         selected.update(evidence.rules(options))
-    pending = {r["file"] for r in rows if r["event"] == "segment_error"}
-    pending -= {r["file"] for r in rows if r["event"] in ("segment", "recovered")}
+    failed_files = {r["file"] for r in rows if r["event"] == "segment_error"}
+    directory = session / "pending"
+    if directory.resolve() != directory:
+        raise ValueError("Invalid pending directory.")
+    pinned_files = {p.name for p in directory.glob("traffic_*.pcapng")
+                    if re.fullmatch(r"traffic_\d+_\d+\.pcapng", p.name)
+                    and p.is_file() and p.resolve() == p}
+    completed = {r["file"] for r in rows if r["event"] in ("segment", "recovered")}
+    pending = (failed_files | pinned_files) - completed
+    for name in pinned_files & completed:
+        (directory / name).unlink()
     journal = Journal(session)
     store.mkdir(parents=True, exist_ok=True)
     errors = 0
@@ -201,17 +255,21 @@ def recover(session, store, tshark):
         if path.parent != session or not re.fullmatch(r"traffic_\d+_\d+\.pcapng", name):
             raise ValueError("Invalid segment path in journal.")
         pinned = session / "pending" / name
-        if pinned.is_file() and pinned.resolve().parent == session / "pending":
+        if name in pinned_files:
             path = pinned
         try:
             counts = evidence.index_segment(path, selected, tshark, store)
         except (OSError, sqlite3.Error, subprocess.CalledProcessError) as error:
             errors += 1
+            if name not in failed_files:
+                journal.add("segment_error", file=name, message=str(error))
             print(f"Unrecovered {name}: {error}", file=sys.stderr)
             continue
         journal.add("recovered", file=name, counts=counts)
         if path == pinned:
             pinned.unlink()
+    if directory.is_dir() and not any(directory.iterdir()):
+        directory.rmdir()
     write_summary(session)
     print(f"Recovered {len(pending)-errors}; unresolved {errors}.")
     return int(bool(errors))
@@ -271,7 +329,7 @@ def monitor(command, session, selected, tshark, store, controlled, journal, arch
     if selected:
         pending.mkdir()
     capture_stop_requested = False
-    def process_segment(path):
+    def process_segment(path, observed=None, size=None):
         started = time.monotonic()
         usage = []
         if selected:
@@ -280,7 +338,8 @@ def monitor(command, session, selected, tshark, store, controlled, journal, arch
             counts = {}
         peak = max((mem for _, mem in usage if mem is not None), default=None)
         cpu = sum(t for t, _ in usage) if usage and all(t is not None for t, _ in usage) else None
-        journal.add("segment", file=path.name, counts=counts, tshark_cpu_seconds=cpu,
+        journal.add("segment", file=path.name, counts=counts, close_observed_at=observed,
+                    file_bytes=size, tshark_cpu_seconds=cpu,
                     tshark_peak_mib=round(peak / 1048576, 2) if peak is not None else None,
                     processing_seconds=round(time.monotonic() - started, 3))
 
@@ -295,7 +354,8 @@ def monitor(command, session, selected, tshark, store, controlled, journal, arch
                     name = os.fsdecode(raw.strip())
                     if name:
                         path = session / Path(name).name
-                        size = 0
+                        observed = datetime.now().astimezone().isoformat(timespec="milliseconds")
+                        size = None
                         pin_error = None
                         if selected:
                             try:
@@ -330,7 +390,12 @@ def monitor(command, session, selected, tshark, store, controlled, journal, arch
                                         except OSError:
                                             if process.poll() is None:
                                                 process.terminate()
-                        notifications.put((path, size, pin_error))
+                        if not selected:
+                            try:
+                                size = path.stat().st_size
+                            except OSError:
+                                pass  # Capture-only ring may already have rotated.
+                        notifications.put((path, size, pin_error, observed))
                         backlog_peak = max(backlog_peak, notifications.qsize())
             finally:
                 eof.set()
@@ -341,6 +406,9 @@ def monitor(command, session, selected, tshark, store, controlled, journal, arch
                     match = re.search(r"Packets received/dropped on interface .*?:\s*(\d+)/(\d+)", line)
                     if match:
                         stats.update(received=int(match[1]), dropped=int(match[2]))
+                        sources = re.findall(r"\b(pcap|dumpcap|flushed|ps_ifdrop):(\d+)\b", line[match.end():])
+                        if sources:
+                            stats["drop_sources"] = {key: int(value) for key, value in sources}
                     if not re.fullmatch(r"Packets:\s*\d+\s*", line):
                         print(line.rstrip(), file=sys.stderr, flush=True)
         reader = threading.Thread(target=read_closed, daemon=True)
@@ -377,11 +445,11 @@ def monitor(command, session, selected, tshark, store, controlled, journal, arch
             watcher.start()
         def consume(item):
             nonlocal failed, last_closed, pending_bytes
-            path, size, pin_error = item
+            path, size, pin_error, observed = item
             try:
                 if pin_error:
                     raise OSError(pin_error)
-                process_segment(path)
+                process_segment(path, observed, size)
                 if selected:
                     with accounting:
                         path.unlink()

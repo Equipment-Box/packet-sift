@@ -22,7 +22,7 @@ for n in range(90):
     if n >= 59:
         Path(f'traffic_{n-59:05d}_20260101000000.pcapng').unlink()
     time.sleep(0.006)
-Path('finished').touch()
+
 """
 
 
@@ -41,9 +41,9 @@ class RingTests(unittest.TestCase):
             session = Path(directory)
             def index(path, *args):
                 deadline = time.monotonic() + 10
-                while not (session / "finished").exists():
+                while not seen and not (session / "pending" / "traffic_00089_20260101000000.pcapng").exists():
                     if time.monotonic() > deadline:
-                        raise TimeoutError("Producer did not finish")
+                        raise TimeoutError("Final closed segment did not reach the index queue")
                     time.sleep(0.02)
                 seen.append(int(path.read_bytes()))
                 return {"dns-error": 0}

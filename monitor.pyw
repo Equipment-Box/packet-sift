@@ -97,9 +97,6 @@ def capture_worker(arguments, stop, events):
             if line.startswith("SessionEvent "):
                 events.put(("journal", json.loads(line[13:])))
                 continue
-            if line.startswith("RuleCounts "):
-                events.put(("counts", json.loads(line[11:])))
-                continue
         code = proc.wait()
         diagnostics.join()
         stop.set()
@@ -447,7 +444,15 @@ class Monitor:
                         self.tree.focus(retained[0])
                         self.tree.selection_set(retained)
             elif tag == "journal":
-                if value["event"] == "segment":
+                if value["event"] == "start":
+                    self.counts = Counter(dict.fromkeys(value["rules"], 0))
+                    if self.counts:
+                        self.summary.set("等待首段分析 · " + ", ".join(self.counts))
+                elif value["event"] == "segment":
+                    self.counts.update(value["counts"])
+                    if self.counts:
+                        self.summary.set("已分析分段的规则命中数 · " + "    ".join(
+                            f"{rule}: {n}" for rule, n in self.counts.items()))
                     self.completed_segments += 1
                     self.progress.set(f"最近完成 {value['time'][11:19]}  ·  {value['file']}  ·  下方含历史记录")
                 elif value["event"] == "stop_requested":
@@ -468,10 +473,6 @@ class Monitor:
                         f"待处理队列峰值 {display('peak_waiting_segments')} 段 · "
                         f"采集后端采样峰值 CPU {display('peak_sampled_cpu_percent')}% / "
                         f"内存 {display('peak_sampled_working_set_mib')} MiB")
-            elif tag == "counts":
-                self.counts.update(value)
-                self.summary.set("本次已处理分段  ·  " + "    ".join(
-                    f"{rule}：{n}" for rule, n in self.counts.items()))
             elif tag.startswith("card"):
                 self.local_button.state(["!disabled"])
                 if tag == "card":
@@ -518,6 +519,10 @@ class Monitor:
                     item.state(["!disabled"])
                 code, detail = value if tag == "finished" else (1, value)
                 self.status.set("采集结束" if not code else "运行中出现错误")
+                if not code and self.completed_segments and self.counts and not any(self.counts.values()):
+                    rules = ", ".join(self.counts)
+                    hint = "成功的 DNS 查询可用域名规则查看。" if list(self.counts) == ["dns-error"] else ""
+                    self.summary.set(f"本次规则命中为 0 · {rules}" + (" · " + hint if hint else ""))
                 if self.stop_reason and not code:
                     self.status.set("已停止：" + self.stop_reason)
                 if code and self.capture_exit_code == 0 and self.failed_segments:

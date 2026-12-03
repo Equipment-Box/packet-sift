@@ -15,11 +15,14 @@ def render(session):
     peak_mib = None
     recovered = set()
     failed_files = set()
-    with (session / "session.jsonl").open(encoding="utf-8") as stream:
+    with (session / "session.jsonl").open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
             try:
                 row = json.loads(line)
             except json.JSONDecodeError:
+                broken += 1
+                continue
+            if not isinstance(row, dict) or not isinstance(row.get("event"), str):
                 broken += 1
                 continue
             event = row["event"]
@@ -61,7 +64,7 @@ def render(session):
     lines.extend(f"{rule}  {count}" for rule, count in sorted(counts.items()))
     if not counts:
         lines.append("没有规则统计")
-    if failed_files:
+    if failed_files or recovered:
         lines.append(f"失败分段已补扫 {len(recovered)}，仍待补扫 {len(failed_files - recovered)}")
     lines.extend(["", "采集质量与资源",
                   f"驱动报告接收 / 丢弃包数  {number('received')} / {number('dropped')}",
@@ -70,6 +73,9 @@ def render(session):
                   f"TShark 累计 CPU 秒（有读数的分段）  {round(cpu_seconds, 3) if measured else '未记录'}",
                   f"TShark CPU 有读数的分段  {measured}/{segments}",
                   f"TShark 单进程观测到的最大工作集 (MiB)  {peak_mib if peak_mib is not None else '未记录'}"])
+    if quality.get("drop_sources"):
+        lines.append("dumpcap drop counters  " + ", ".join(
+            f"{key}={value}" for key, value in quality["drop_sources"].items()))
     return "\n".join(lines) + "\n"
 
 

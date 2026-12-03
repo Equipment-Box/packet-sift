@@ -1,6 +1,7 @@
 """Run CLI scans against small generated captures using the installed TShark."""
 import hashlib
 import ipaddress
+import json
 from pathlib import Path
 import shutil
 import sqlite3
@@ -69,6 +70,33 @@ class OfflineScanTests(unittest.TestCase):
             self.assertEqual(self.rows(), expected)
         self.assertEqual([p.name for p in self.store.glob("*.capture")], [digest + ".capture"])
         self.assertEqual((self.store / (digest + ".capture")).read_bytes(), self.sample.read_bytes())
+
+    def test_dumpcap_pipe_rotation_and_diagnostics(self):
+        # Exercise the installed binaries without opening a real adapter.
+        folder = self.sample.parent / "captures"
+        frame = dns_frame(True)
+        data = PCAP_HEADER + b"".join(
+            struct.pack("<IIII", 1700000000 + i, 0, len(frame), len(frame)) + frame
+            for i in range(80))
+        cmd = [sys.executable, capture.__file__, "start", "-", "--buffer-mib", "16",
+               "--segment-kb", "2", "--dns-errors", "--output", str(folder),
+               "--store", str(self.store)]
+        result = subprocess.run(cmd, input=data, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log, = folder.glob("*/session.jsonl")
+        rows = list(map(json.loads, log.read_bytes().splitlines()))
+        self.assertEqual(rows[0]["requested_buffer_mib"], 16)
+        segments = [row for row in rows if row["event"] == "segment"]
+        self.assertGreater(len(segments), 1)
+        self.assertEqual(sum(row["counts"]["dns-error"] for row in segments), 80)
+        for row in segments:
+            if row["close_observed_at"] is not None:
+                self.assertEqual(row["file_bytes"], (log.parent / row["file"]).stat().st_size)
+        self.assertTrue(any(row["close_observed_at"] for row in segments))
+        quality, = [row for row in rows if row["event"] == "quality"]
+        self.assertEqual(quality["dropped"], 0)
+        if b"pcap:0" in result.stderr:
+            self.assertEqual(quality["drop_sources"]["pcap"], 0)
 
     def test_no_match_and_empty_capture(self):
         self.scan("--domain", "other.test")
